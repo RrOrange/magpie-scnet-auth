@@ -130,45 +130,101 @@ function forwardUpstream(upstream, method, path, headers, body) {
 async function ensureProxy() {
   if (proxyState) return proxyState
   const upstream = UPSTREAM_BASE
-  const server = createServer((req, res) => {
-    const reqPath = req.url || "/"
-    const reqMethod = req.method || "GET"
-    const chunks = []
-    req.on("data", (c) => chunks.push(c))
-    req.on("end", async () => {
-      let body = Buffer.concat(chunks)
-      let parsed = null
-      if (body.length) try { parsed = JSON.parse(body.toString("utf8")) } catch {}
-      if (parsed) {
-        for (const k of DROP_PARAMS) delete parsed[k]
-        body = Buffer.from(JSON.stringify(parsed), "utf8")
-      }
-      const headers = { ...req.headers }
-      delete headers.connection
-      delete headers["content-length"]
-      delete headers.host
-      let result
-      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        result = await forwardUpstream(upstream, reqMethod, reqPath, headers, body)
-        if (result.status !== 400 || !isCode10013(result.body)) break
-        if (!parsed || !simplifyTools(parsed, attempt + 1)) break
-        body = Buffer.from(JSON.stringify(parsed), "utf8")
-      }
-      const outHeaders = { ...result.headers }
-      delete outHeaders.connection
-      delete outHeaders["transfer-encoding"]
-      if (!outHeaders["content-type"]) outHeaders["content-type"] = "application/json"
-      res.writeHead(result.status, outHeaders)
-      res.end(result.body)
+  const startPort = PROXY_PORT
+  const maxPortTry = 10
+  let lastErr = null
+  for (let offset = 0; offset < maxPortTry; offset++) {
+    const port = startPort + offset
+    const server = createServer((req, res) => {
+      const reqPath = req.url || "/"
+      const reqMethod = req.method || "GET"
+      const chunks = []
+      req.on("data", (c) => chunks.push(c))
+      req.on("end", async () => {
+        let body = Buffer.concat(chunks)
+        let parsed = null
+        if (body.length) try { parsed = JSON.parse(body.toString("utf8")) } catch {}
+        if (parsed) {
+          for (const k of DROP_PARAMS) delete parsed[k]
+          body = Buffer.from(JSON.stringify(parsed), "utf8")
+        }
+        const headers = { ...req.headers }
+        delete headers.connection
+        delete headers["content-length"]
+        delete headers.host
+        let result
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+          result = await forwardUpstream(upstream, reqMethod, reqPath, headers, body)
+          if (result.status !== 400 || !isCode10013(result.body)) break
+          if (!parsed || !simplifyTools(parsed, attempt + 1)) break
+          body = Buffer.from(JSON.stringify(parsed), "utf8")
+        }
+        const outHeaders = { ...result.headers }
+        delete outHeaders.connection
+        delete outHeaders["transfer-encoding"]
+        if (!outHeaders["content-type"]) outHeaders["content-type"] = "application/json"
+        res.writeHead(result.status, outHeaders)
+        res.end(result.body)
+      })
     })
-  })
-  await new Promise((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(PROXY_PORT, "127.0.0.1", resolve)
-  })
-  server.unref?.()
-  proxyState = { server, baseURL: `http://127.0.0.1:${PROXY_PORT}` }
-  return proxyState
+    try {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject)
+        server.listen(port, "127.0.0.1", resolve)
+      })
+      server.unref?.()
+      proxyState = { server, baseURL: `http://127.0.0.1:${port}` }
+      return proxyState
+    } catch (e) {
+      lastErr = e
+      try { server.close() } catch {}
+    }
+  }
+  // 所有备用端口都被占用时，最后尝试原始端口一次（可能此时已释放）
+  try {
+    const server = createServer((req, res) => {
+      const reqPath = req.url || "/"
+      const reqMethod = req.method || "GET"
+      const chunks = []
+      req.on("data", (c) => chunks.push(c))
+      req.on("end", async () => {
+        let body = Buffer.concat(chunks)
+        let parsed = null
+        if (body.length) try { parsed = JSON.parse(body.toString("utf8")) } catch {}
+        if (parsed) {
+          for (const k of DROP_PARAMS) delete parsed[k]
+          body = Buffer.from(JSON.stringify(parsed), "utf8")
+        }
+        const headers = { ...req.headers }
+        delete headers.connection
+        delete headers["content-length"]
+        delete headers.host
+        let result
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+          result = await forwardUpstream(upstream, reqMethod, reqPath, headers, body)
+          if (result.status !== 400 || !isCode10013(result.body)) break
+          if (!parsed || !simplifyTools(parsed, attempt + 1)) break
+          body = Buffer.from(JSON.stringify(parsed), "utf8")
+        }
+        const outHeaders = { ...result.headers }
+        delete outHeaders.connection
+        delete outHeaders["transfer-encoding"]
+        if (!outHeaders["content-type"]) outHeaders["content-type"] = "application/json"
+        res.writeHead(result.status, outHeaders)
+        res.end(result.body)
+      })
+    }
+    await new Promise((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(startPort, "127.0.0.1", resolve)
+    })
+    server.unref?.()
+    proxyState = { server, baseURL: `http://127.0.0.1:${startPort}` }
+    return proxyState
+  } catch (e2) {
+    lastErr = e2
+  }
+  throw lastErr || new Error("scnet proxy: no free port available")
 }
 
 async function proxyBaseURL() {
@@ -466,10 +522,11 @@ function toModel(id, meta) {
 export const SCNetAuthPlugin = async ({ client }) => ({
   config: async (cfg) => {
     cfg.provider ??= {}
+    const proxyURL = await proxyBaseURL()
     cfg.provider[PROVIDER] ??= {
       name: "SCNet 计算互联网",
       npm: "@ai-sdk/openai-compatible",
-      api: UPSTREAM_BASE,
+      api: proxyURL,
       models: Object.fromEntries(
         Object.entries(FALLBACK).map(([id, m]) => [
           id,
@@ -538,8 +595,8 @@ export const SCNetAuthPlugin = async ({ client }) => ({
       const auth = await getAuth()
       if (auth?.type !== "api") return {}
       const cred = await resolveCred(auth.key)
-      // 强制走本地过滤代理；自定义 baseUrl 仅用于 models 发现，不直连发给上游。
-      return { baseURL: await proxyBaseURL(), apiKey: cred.apiKey }
+      const proxyURL = await proxyBaseURL()
+      return { baseURL: proxyURL, apiKey: cred.apiKey }
     },
   },
 
